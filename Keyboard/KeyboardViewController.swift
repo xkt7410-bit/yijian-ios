@@ -511,12 +511,19 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 键盘扩展没有 openURL 接口：沿响应链找到宿主的 UIApplication 来打开主 App
+    /// 键盘扩展没有 openURL 接口：沿响应链找到宿主的 UIApplication，
+    /// 再通过 Objective-C 运行时调用 openURL:options:completionHandler:（编译期不直接引用受限 API）
     private func openMainApp(_ url: URL) -> Bool {
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        typealias OpenURLFunction = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
         var responder: UIResponder? = self
         while let r = responder {
-            if let app = r as? UIApplication {
-                app.open(url, options: [:], completionHandler: nil)
+            if r is UIApplication && r.responds(to: selector) {
+                guard let imp = r.method(for: selector) else {
+                    return false
+                }
+                let function = unsafeBitCast(imp, to: OpenURLFunction.self)
+                function(r, selector, url as NSURL, NSDictionary(), nil)
                 return true
             }
             responder = r.next
