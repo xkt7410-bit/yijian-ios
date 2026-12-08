@@ -1,12 +1,14 @@
 import UIKit
 
 /// 译键 键盘扩展：
-///   ┌ 状态栏（方向 / 耗时 / 错误）     ↶原文  ⚙️  ⌫ ┐
-///   │            大输入框（原文 / 译文，只读）          │
-///   │ [读取并译 → Shqip]   [读取并译 → English]         │
-///   │ [翻译 → Shqip]       [翻译 → English]             │
-///   └ [🌐] [清空] [中⇄外] [  替换原文并发送  ] [收起]   ┘
-/// 翻译规则：中文 → 阿尔巴尼亚语 / 英语（看按的是哪个键）；阿尔巴尼亚语 / 英语 → 中文。
+///   ┌ [⚙️]          [↶原文] [清空聊天框] [⌫ 退格] ┐
+///   │ 状态栏（方向 / 耗时 / 错误）                  │
+///   │       大输入框（只读，内容长时可上下滑动）      │
+///   │ [  中文→阿语  ]   [  中文→英语  ]             │
+///   │ [             翻译              ]             │
+///   └ [🌐] [清空] [中⇄外] [   发送   ] [收起]       ┘
+/// 中文→阿语 / 中文→英语：读取聊天框 → 翻译 → 直接替换聊天框里的原文。
+/// 翻译：读取聊天框（阿语 / 英语）→ 译成中文，只显示在大输入框里，不动聊天框。
 /// ⚙️ 页：从剪贴板粘贴 API Key、切换模型、清除 Key。
 final class KeyboardViewController: UIInputViewController {
 
@@ -25,6 +27,9 @@ final class KeyboardViewController: UIInputViewController {
     /// 最近一次选择的外语（sq / en）
     private var lastForeign = LangCode.albanian
     private let lastVoiceIdKey = "last_voice_id"
+    /// 最近一次替换聊天框：原文 / 填进去的译文（供「↶原文」把聊天框换回来）
+    private var hostOriginal = ""
+    private var hostReplacement = ""
 
     // MARK: - 颜色
 
@@ -47,6 +52,7 @@ final class KeyboardViewController: UIInputViewController {
     private let restoreButton = UIButton(type: .system)
     private let gearButton = UIButton(type: .system)
     private let backspaceButton = UIButton(type: .system)
+    private let clearHostButton = UIButton(type: .system)
     private let textView = UITextView()
     private let placeholderLabel = UILabel()
     private var translateButtons: [UIButton] = []
@@ -68,7 +74,7 @@ final class KeyboardViewController: UIInputViewController {
         buildMainView()
         buildSettingsView()
         settingsStack.isHidden = true
-        setStatus("先在聊天框里打字，再点「读取并译」", colorSub)
+        setStatus("在聊天框打中文 → 点「中文→阿语 / 中文→英语」；看外语消息 → 点「翻译」", colorSub)
         // 从「译键」App 的语音翻译回来时，检查剪贴板里的语音结果
         NotificationCenter.default.addObserver(self, selector: #selector(hostWillEnterForeground),
                                                name: .NSExtensionHostWillEnterForeground, object: nil)
@@ -81,7 +87,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         if heightConstraint == nil {
-            let c = view.heightAnchor.constraint(equalToConstant: 330)
+            let c = view.heightAnchor.constraint(equalToConstant: 350)
             c.priority = UILayoutPriority(999)
             c.isActive = true
             heightConstraint = c
@@ -89,7 +95,7 @@ final class KeyboardViewController: UIInputViewController {
         if !hasFullAccess {
             setStatus("请先到 设置 → 通用 → 键盘 → 键盘 → 译键，打开「允许完全访问」，否则无法联网", colorError)
         } else if !SettingsStore.load().hasApiKey {
-            setStatus("还没有 API Key：点右上角 ⚙️，从剪贴板粘贴 Key", colorError)
+            setStatus("还没有 API Key：点左上角 ⚙️，从剪贴板粘贴 Key", colorError)
         }
         checkVoiceResult()
     }
@@ -108,19 +114,18 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(mainStack)
         pin(mainStack)
 
-        // 状态栏：右上角是 ⚙️ 和 ⌫ 退格
-        statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.numberOfLines = 2
-        statusLabel.adjustsFontSizeToFitWidth = true
-        statusLabel.minimumScaleFactor = 0.8
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // 顶部一行：左上角 ⚙️；右边 ↶原文、清空聊天框、⌫ 退格
+        configurePill(gearButton, title: "⚙️")
+        gearButton.addTarget(self, action: #selector(openSettings), for: .touchUpInside)
 
         configurePill(restoreButton, title: "↶ 原文")
         restoreButton.addTarget(self, action: #selector(restoreSource), for: .touchUpInside)
         restoreButton.isHidden = true
 
-        configurePill(gearButton, title: "⚙️")
-        gearButton.addTarget(self, action: #selector(openSettings), for: .touchUpInside)
+        configurePill(clearHostButton, title: "清空聊天框")
+        clearHostButton.setTitleColor(colorError, for: .normal)
+        clearHostButton.backgroundColor = colorKey
+        clearHostButton.addTarget(self, action: #selector(clearHostText), for: .touchUpInside)
 
         configurePill(backspaceButton, title: "⌫ 退格")
         backspaceButton.titleLabel?.font = .systemFont(ofSize: 15)
@@ -131,15 +136,28 @@ final class KeyboardViewController: UIInputViewController {
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(backspaceLongPress(_:)))
         backspaceButton.addGestureRecognizer(longPress)
 
-        let topRow = UIStackView(arrangedSubviews: [statusLabel, restoreButton, gearButton, backspaceButton])
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let topRow = UIStackView(arrangedSubviews: [gearButton, spacer, restoreButton, clearHostButton, backspaceButton])
         topRow.axis = .horizontal
         topRow.spacing = 6
         topRow.alignment = .fill
-        topRow.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        topRow.heightAnchor.constraint(equalToConstant: 34).isActive = true
+
+        // 状态栏单独一行
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.numberOfLines = 2
+        statusLabel.adjustsFontSizeToFitWidth = true
+        statusLabel.minimumScaleFactor = 0.8
+        statusLabel.heightAnchor.constraint(equalToConstant: 30).isActive = true
 
         // 大输入框（iOS 键盘里的输入框无法接收任何键盘输入，所以只读，可滚动和长按选择）
         textView.isEditable = false
         textView.isSelectable = true
+        textView.isScrollEnabled = true
+        textView.alwaysBounceVertical = true
+        textView.showsVerticalScrollIndicator = true
         textView.font = .systemFont(ofSize: 16)
         textView.backgroundColor = colorKey
         textView.layer.cornerRadius = 12
@@ -147,7 +165,7 @@ final class KeyboardViewController: UIInputViewController {
         textView.setContentHuggingPriority(.defaultLow, for: .vertical)
         textView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        placeholderLabel.text = "在聊天框打字 →「读取并译」，译文会显示在这里"
+        placeholderLabel.text = "译文会显示在这里，内容长时可上下滑动"
         placeholderLabel.font = .systemFont(ofSize: 14)
         placeholderLabel.textColor = .placeholderText
         placeholderLabel.numberOfLines = 2
@@ -159,34 +177,34 @@ final class KeyboardViewController: UIInputViewController {
             placeholderLabel.widthAnchor.constraint(equalTo: textView.widthAnchor, constant: -22)
         ])
 
-        // 第一行：读取聊天框并翻译
-        let readSq = makeKey("读取并译 → Shqip", bg: colorPrimary, fg: .white, action: #selector(readTranslateAlbanian))
-        let readEn = makeKey("读取并译 → English", bg: colorPrimary, fg: .white, action: #selector(readTranslateEnglish))
-        readSq.titleLabel?.font = .boldSystemFont(ofSize: 15)
-        readEn.titleLabel?.font = .boldSystemFont(ofSize: 15)
-        let row1 = makeRow([readSq, readEn])
+        // 第一行：读取聊天框 → 翻译 → 替换原文
+        let toSq = makeKey("中文→阿语", bg: colorPrimary, fg: .white, action: #selector(replaceAlbanian))
+        let toEn = makeKey("中文→英语", bg: colorPrimary, fg: .white, action: #selector(replaceEnglish))
+        toSq.titleLabel?.font = .boldSystemFont(ofSize: 16)
+        toEn.titleLabel?.font = .boldSystemFont(ofSize: 16)
+        let row1 = makeRow([toSq, toEn])
 
-        // 第二行：翻译大输入框里的内容
-        let transSq = makeKey("翻译 → Shqip", bg: colorKeyLight, fg: colorPrimary, action: #selector(translateAlbanian))
-        let transEn = makeKey("翻译 → English", bg: colorKeyLight, fg: colorPrimary, action: #selector(translateEnglish))
-        let row2 = makeRow([transSq, transEn])
-        translateButtons = [readSq, readEn, transSq, transEn]
+        // 第二行：读取聊天框里的外语 → 译成中文，只显示
+        let toZh = makeKey("翻译", bg: colorKeyLight, fg: colorPrimary, action: #selector(translateToChinese))
+        toZh.titleLabel?.font = .boldSystemFont(ofSize: 16)
+        let row2 = makeRow([toZh])
+        translateButtons = [toSq, toEn, toZh]
 
         // 第三行：🌐 是苹果强制要求的"切换键盘"键
         nextKeyboardButton = makeKey("🌐", bg: colorKey, fg: .label, action: nil)
         nextKeyboardButton.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
         let clear = makeKey("清空", bg: colorKey, fg: .label, action: #selector(clearContent))
         let toggle = makeKey("中⇄外", bg: colorKeyLight, fg: colorPrimary, action: #selector(toggleLanguage))
-        let replaceSend = makeKey("替换原文并发送", bg: .systemGreen, fg: .white, action: #selector(replaceAndSend))
-        replaceSend.titleLabel?.font = .boldSystemFont(ofSize: 15)
+        let send = makeKey("发送", bg: .systemGreen, fg: .white, action: #selector(sendTapped))
+        send.titleLabel?.font = .boldSystemFont(ofSize: 16)
         let hide = makeKey("收起 ⌄", bg: colorKey, fg: .label, action: #selector(hideTapped))
-        let row3 = makeRow([nextKeyboardButton, clear, toggle, replaceSend, hide], equal: false)
+        let row3 = makeRow([nextKeyboardButton, clear, toggle, send, hide], equal: false)
         nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
         toggle.widthAnchor.constraint(equalTo: clear.widthAnchor).isActive = true
         hide.widthAnchor.constraint(equalTo: clear.widthAnchor).isActive = true
-        replaceSend.widthAnchor.constraint(equalTo: clear.widthAnchor, multiplier: 2).isActive = true
+        send.widthAnchor.constraint(equalTo: clear.widthAnchor, multiplier: 2).isActive = true
 
-        for v in [topRow, textView, row1, row2, row3] as [UIView] {
+        for v in [topRow, statusLabel, textView, row1, row2, row3] as [UIView] {
             mainStack.addArrangedSubview(v)
         }
     }
@@ -304,57 +322,96 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - 翻译
 
-    @objc private func readTranslateAlbanian() {
-        readAndTranslate(foreign: LangCode.albanian)
+    @objc private func replaceAlbanian() {
+        readTranslateReplace(foreign: LangCode.albanian)
     }
 
-    @objc private func readTranslateEnglish() {
-        readAndTranslate(foreign: LangCode.english)
+    @objc private func replaceEnglish() {
+        readTranslateReplace(foreign: LangCode.english)
     }
 
-    @objc private func translateAlbanian() {
-        Task { await doTranslate(foreign: LangCode.albanian) }
-    }
-
-    @objc private func translateEnglish() {
-        Task { await doTranslate(foreign: LangCode.english) }
-    }
-
-    /// 一键：读取聊天框文字 → 放进大输入框 → 翻译
-    private func readAndTranslate(foreign: String) {
+    /// 一键：读取聊天框里的中文 → 译成 foreign（阿语 / 英语）→ 替换聊天框里的原文
+    private func readTranslateReplace(foreign: String) {
         if translating {
             return
         }
         let text = hostText()
         if text.trimmed.isEmpty {
-            setStatus("聊天框里没有文字：先用其他键盘打字，再切回译键点「读取并译」", colorError)
+            setStatus("聊天框里没有文字：先用其他键盘打中文，再切回译键点「中文→\(foreignShortName(foreign))」", colorError)
+            return
+        }
+        if !KeyboardViewController.isMostlyChinese(text) {
+            setStatus("聊天框里不是中文，没有替换。看外语消息请点「翻译」", colorError)
             return
         }
         content = text
         lastSource = ""
-        Task { await doTranslate(foreign: foreign) }
+        Task {
+            guard let translated = await doTranslate(foreign: foreign) else {
+                return
+            }
+            // 翻译期间聊天框被改动过（比如切了聊天），就不替换，避免填错地方
+            if hostText() != text {
+                setStatus("聊天框内容已经变了，没有替换。译文在大输入框里", colorError)
+                return
+            }
+            replaceHostText(with: translated)
+            hostOriginal = text
+            hostReplacement = translated
+            restoreButton.isHidden = false
+            setStatus("✓ 已替换成\(foreignShortName(foreign))。确认无误后点 App 的发送箭头；不满意点「↶ 原文」", colorOK)
+        }
     }
 
-    /// 翻译大输入框里的内容：中文 → foreign（sq / en）；阿尔巴尼亚语 / 英语 → 中文
-    private func doTranslate(foreign: String) async {
+    /// 读取聊天框里的阿语 / 英语 → 译成中文，只显示在大输入框（不动聊天框）
+    @objc private func translateToChinese() {
         if translating {
             return
         }
+        let text = hostText()
+        if text.trimmed.isEmpty {
+            setStatus("聊天框里没有文字：先把外语消息复制、粘贴到聊天框，再点「翻译」", colorError)
+            return
+        }
+        if KeyboardViewController.isMostlyChinese(text) {
+            setStatus("聊天框里是中文，不用译成中文。要发外语请点「中文→阿语 / 中文→英语」", colorError)
+            return
+        }
+        content = text
+        lastSource = ""
+        Task {
+            _ = await doTranslate(foreign: lastForeign)
+            textView.setContentOffset(.zero, animated: false)
+        }
+    }
+
+    private func foreignShortName(_ code: String) -> String {
+        return code == LangCode.english ? "英语" : "阿语"
+    }
+
+    /// 翻译大输入框里的内容：中文 → foreign（sq / en）；阿尔巴尼亚语 / 英语 → 中文。
+    /// 成功时返回译文，失败返回 nil（错误已显示在状态栏）。
+    @discardableResult
+    private func doTranslate(foreign: String) async -> String? {
+        if translating {
+            return nil
+        }
         let source = content.trimmed
         if source.isEmpty {
-            setStatus("大输入框是空的：先在聊天框打字，再点「读取并译」", colorError)
-            return
+            setStatus("大输入框是空的", colorError)
+            return nil
         }
         if !hasFullAccess {
             setStatus("没有联网权限：请到 设置 → 通用 → 键盘 → 键盘 → 译键，打开「允许完全访问」", colorError)
-            return
+            return nil
         }
         // 已经有现成的版本就直接显示，不重复请求
         if let zh = versions[LangCode.chinese], zh.trimmed == source,
            let ready = versions[foreign], !ready.isEmpty {
             lastForeign = foreign
+            lastSource = source
             showVersion(ready, label: LangCode.label(foreign))
-            return
+            return ready
         }
         let settings = SettingsStore.load()
         translating = true
@@ -388,6 +445,7 @@ final class KeyboardViewController: UIInputViewController {
             versions = v
             let seconds = String(format: "%.1f", Double(result.durationMs) / 1000)
             setStatus("✓ \(result.directionLabel) · \(seconds)s · \(result.modelName)", colorOK)
+            return result.translatedText
         } catch let e as TranslationError {
             var message = e.message
             if e.httpCode > 0 {
@@ -398,6 +456,7 @@ final class KeyboardViewController: UIInputViewController {
         } catch {
             setStatus("翻译失败：\(error.localizedDescription)", colorError)
         }
+        return nil
     }
 
     private func setTranslateButtonsEnabled(_ enabled: Bool) {
@@ -413,7 +472,7 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func toggleLanguage() {
         let current = content.trimmed
         if current.isEmpty {
-            setStatus("大输入框是空的：先「读取并译」", colorError)
+            setStatus("大输入框是空的：先点「中文→阿语 / 中文→英语」或「翻译」", colorError)
             return
         }
         var foreignKey = lastForeign
@@ -440,34 +499,29 @@ final class KeyboardViewController: UIInputViewController {
         setStatus("当前显示：\(label)。按「中⇄外」可切换", colorOK)
     }
 
-    // MARK: - 替换原文并发送
+    // MARK: - 发送 / 聊天框操作
 
-    /// 规则：
-    /// - 大输入框是阿语 / 英语：删掉聊天框原文，填入大输入框内容，然后发送（聊天框是空的也照样填入并发送）。
-    /// - 大输入框是空的或是中文：不替换，只发送聊天框里原有的内容（防止把中文发出去）。
-    /// 注意：键盘只能发一个"回车"。回车键是「发送」的 App（如微信）会直接发出；
-    ///       回车是换行的 App（如 WhatsApp）不插入回车，请点 App 自己的发送按钮。
-    @objc private func replaceAndSend() {
-        let text = content.trimmed
-        if text.isEmpty || KeyboardViewController.isMostlyChinese(text) {
-            let sent = sendReturn()
-            let why = text.isEmpty ? "大输入框是空的" : "大输入框是中文，不会替换"
-            setStatus(sent ? "\(why)，已发送聊天框原有内容" : "\(why)。这个 App 的回车不是发送，请点 App 的发送按钮",
-                      sent ? colorOK : colorSub)
-            return
-        }
-        replaceHostText(with: text)
-        let sent = sendReturn()
-        setStatus(sent ? "✓ 已替换并发送" : "✓ 已替换原文。这个 App 的回车不是发送，请点 App 的发送按钮", colorOK)
-    }
-
-    /// 回车键类型是「发送」时插入回车（等于按发送）；否则不插入，避免多出空行
-    private func sendReturn() -> Bool {
+    /// 键盘没有办法按 App 的发送按钮，只能输入一个"回车"：
+    /// 回车键声明为「发送」的 App（如微信）会发出去；其余 App 不输入，避免多出空行。
+    @objc private func sendTapped() {
         if textDocumentProxy.returnKeyType == .send {
             textDocumentProxy.insertText("\n")
-            return true
+            setStatus("已按回车发送。如果只是换行了，说明这个 App 不支持键盘发送，请点 App 的发送箭头", colorOK)
+        } else {
+            setStatus("这个 App 的回车不是「发送」，键盘没法替你发送，请点 App 自己的发送箭头", colorSub)
         }
-        return false
+    }
+
+    /// 清空聊天框里的文字（iOS 只告诉键盘光标附近的一段，特别长的内容可能要多点一次）
+    @objc private func clearHostText() {
+        if hostText().isEmpty {
+            setStatus("聊天框已经是空的", colorSub)
+            return
+        }
+        replaceHostText(with: "")
+        hostOriginal = ""
+        hostReplacement = ""
+        setStatus("已清空聊天框（如果还有剩余，再点一次）", colorSub)
     }
 
     /// 删除聊天框里光标前后的文字，再填入 text
@@ -483,7 +537,9 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.deleteBackward()
             }
         }
-        textDocumentProxy.insertText(text)
+        if !text.isEmpty {
+            textDocumentProxy.insertText(text)
+        }
     }
 
     /// 光标前 + 光标后（iOS 只提供光标附近的一段，长文本可能读不全）
@@ -527,6 +583,19 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func restoreSource() {
+        // 刚刚替换过聊天框、且之后没再改动：把聊天框也换回原文
+        if !hostOriginal.isEmpty && hostText() == hostReplacement {
+            let original = hostOriginal
+            replaceHostText(with: original)
+            hostOriginal = ""
+            hostReplacement = ""
+            content = original
+            lastSource = ""
+            setStatus("已把聊天框换回原文", colorSub)
+            return
+        }
+        hostOriginal = ""
+        hostReplacement = ""
         if lastSource.isEmpty {
             return
         }
@@ -585,7 +654,7 @@ final class KeyboardViewController: UIInputViewController {
         mainStack.isHidden = false
         let s = SettingsStore.load()
         if s.hasApiKey {
-            setStatus("\(s.summary)。在聊天框打字后点「读取并译」", colorSub)
+            setStatus("\(s.summary)。在聊天框打中文后点「中文→阿语 / 中文→英语」", colorSub)
         }
     }
 

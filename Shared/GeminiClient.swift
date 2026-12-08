@@ -28,11 +28,11 @@ final class GeminiClient {
                        foreignTarget: String = LangCode.albanian) async throws -> TranslationResult {
         let cleanKey = apiKey.trimmed
         if cleanKey.isEmpty {
-            throw TranslationError("还没有保存 API Key：请点键盘右上角 ⚙️，从剪贴板粘贴 Key")
+            throw TranslationError("还没有保存 API Key：请点键盘左上角 ⚙️，从剪贴板粘贴 Key")
         }
         let cleanText = inputText.trimmed
         if cleanText.isEmpty {
-            throw TranslationError("没有要翻译的文字：先在聊天框里打字，再点「读取并译」")
+            throw TranslationError("没有要翻译的文字：先在聊天框里打字，再点翻译键")
         }
         var targetLang = LanguageDetector.decideTarget(cleanText)
         if targetLang == LangCode.albanian && foreignTarget == LangCode.english {
@@ -251,7 +251,7 @@ final class GeminiClient {
         case .cannotFindHost, .dnsLookupFailed:
             return "无法连接 Google 服务器（域名解析失败），请检查手机网络"
         case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
-            return "无法联网。若在键盘中出现：请到 设置 → 通用 → 键盘 → 键盘 → 译键，打开「允许完全访问」"
+            return "系统不允许联网（\(e.code.rawValue)）：请到 设置 → 译键 → 无线数据，选「无线局域网与蜂窝网络」；并确认手机有网、需要的话开着 VPN"
         case .cannotConnectToHost, .networkConnectionLost:
             return "无法连接 Google 服务器，请检查手机网络或代理"
         case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
