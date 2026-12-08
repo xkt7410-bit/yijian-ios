@@ -8,7 +8,7 @@ private let enableSteps: [String] = [
     "回到本页点「复制 Key」。",
     "在任意聊天框里按住 🌐 切换到「译键」，点右上角 ⚙️ →「粘贴 Key」。键盘和本 App 的存储是分开的，所以键盘里必须单独粘贴一次。",
     "使用：「粘贴」或「读取输入框」→「转换」→「上屏」/「替换原文」，或「复制」后自己粘贴。",
-    "语音：键盘上点「🎤 语音」会跳到本 App 自动录音（第一次请允许麦克风），说完点「结束」，再点左上角「◀」返回聊天，键盘里会自动出现中文；按「中⇄Shqip」可切到阿语。"
+    "语音：在键盘上按住「🎤」说话、松开结束，大输入框里直接出现中文；按「中⇄Shqip」可切到阿语。第一次（或手机重启后）会自动跳到本 App 开启「后台语音」并录这一段（请允许麦克风），之后点左上角「◀」返回聊天即可。"
 ]
 
 struct ContentView: View {
@@ -99,10 +99,14 @@ struct ContentView: View {
             .navigationTitle("译键 · 翻译输入法")
         }
         .navigationViewStyle(.stack)
-        .onAppear(perform: loadSettings)
-        // 键盘上点 🎤 会打开 yijian://voice：直接进入录音页并开始录音
+        .onAppear {
+            loadSettings()
+            voiceModel.setupBridge()
+        }
+        // 键盘上按 🎤 而后台语音没开时，会打开 yijian://voice：开启后台语音并立即开始录这一段
         .onOpenURL { url in
             if url.scheme == "yijian" && url.host == "voice" {
+                voiceModel.setupBridge()
                 showVoice = true
                 voiceModel.start()
             }

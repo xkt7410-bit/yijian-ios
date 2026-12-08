@@ -22,6 +22,13 @@ final class KeyboardViewController: UIInputViewController {
     /// 同一段内容的中文版 / 阿语版（键：zh / sq），供「中⇄Shqip」即时切换
     private var versions: [String: String] = [:]
     private let lastVoiceIdKey = "last_voice_id"
+    // 🎤 按住说话的状态
+    private var micButton: UIButton?
+    private var micHolding = false
+    private var micAcked = false
+    private var micWorking = false
+    private var micPressedAt = Date()
+    private var micPressId = 0
 
     // MARK: - 颜色
 
@@ -64,10 +71,26 @@ final class KeyboardViewController: UIInputViewController {
         buildMainView()
         buildSettingsView()
         settingsStack.isHidden = true
-        setStatus("粘贴或读取输入框文字后，点「转换」；点 🎤 可语音输入", colorSub)
+        setStatus("粘贴或读取输入框文字后，点「转换」；按住 🎤 可语音输入", colorSub)
         // 从「译键」App 录音回来时，检查剪贴板里的语音结果
         NotificationCenter.default.addObserver(self, selector: #selector(hostWillEnterForeground),
                                                name: .NSExtensionHostWillEnterForeground, object: nil)
+        setupVoiceBridge()
+    }
+
+    /// 接收后台「译键」App 发来的录音状态
+    private func setupVoiceBridge() {
+        let bridge = DarwinBridge.shared
+        bridge.observe(VoiceBridge.recording) { [weak self] in
+            self?.onRemoteRecording()
+        }
+        bridge.observe(VoiceBridge.done) { [weak self] in
+            self?.micWorking = false
+            self?.checkVoiceResult()
+        }
+        bridge.observe(VoiceBridge.failed) { [weak self] in
+            self?.onRemoteFailed()
+        }
     }
 
     @objc private func hostWillEnterForeground() {
@@ -171,7 +194,10 @@ final class KeyboardViewController: UIInputViewController {
         let backspace = makeKey("⌫ 退格", bg: colorKey, fg: .label, action: #selector(backspaceTapped))
         let enter = makeKey("⏎ 发送", bg: colorKey, fg: .label, action: #selector(enterTapped))
         let hide = makeKey("收起 ⌄", bg: colorKey, fg: .label, action: #selector(hideTapped))
-        let mic = makeKey("🎤 语音", bg: colorKeyLight, fg: colorPrimary, action: #selector(micTapped))
+        let mic = makeKey("🎤 按住说", bg: colorKeyLight, fg: colorPrimary, action: nil)
+        mic.addTarget(self, action: #selector(micDown), for: .touchDown)
+        mic.addTarget(self, action: #selector(micUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        micButton = mic
         let row3 = makeRow([nextKeyboardButton, mic, backspace, enter, hide], equal: false)
         mic.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
         backspace.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
@@ -383,16 +409,105 @@ final class KeyboardViewController: UIInputViewController {
         setStatus("当前显示：\(label)。再按「中⇄Shqip」切回", colorOK)
     }
 
-    // MARK: - 🎤 语音（键盘不能用麦克风，跳到「译键」App 录音）
+    // MARK: - 🎤 语音
+    // 苹果不允许键盘使用麦克风，所以由后台的「译键」App 录音（百度/搜狗输入法同款思路）：
+    // 按下 → 通知 App 开始录；松开 → 通知 App 结束并识别；App 把结果放进剪贴板后通知键盘。
+    // 如果 0.7 秒内 App 没回应（后台语音没开），就跳到 App 开启，并在 App 里录这一段。
 
-    @objc private func micTapped() {
+    @objc private func micDown() {
+        if !hasFullAccess {
+            setStatus("语音需要先打开「允许完全访问」：设置 → 通用 → 键盘 → 键盘 → 译键", colorError)
+            return
+        }
+        if micWorking {
+            setStatus("上一段还在识别中，请稍等…", colorPrimary)
+            return
+        }
+        micHolding = true
+        micAcked = false
+        micPressedAt = Date()
+        micPressId += 1
+        let pressId = micPressId
+        micButton?.backgroundColor = UIColor.systemRed
+        micButton?.setTitleColor(.white, for: .normal)
+        setStatus("正在连接语音…", colorPrimary)
+        DarwinBridge.shared.post(VoiceBridge.start)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self?.checkMicAck(pressId)
+        }
+    }
+
+    @objc private func micUp() {
+        resetMicButton()
+        if !micHolding {
+            return
+        }
+        micHolding = false
+        if !micAcked {
+            // 还没连上：等 checkMicAck 决定是否跳转
+            return
+        }
+        if Date().timeIntervalSince(micPressedAt) < 0.6 {
+            DarwinBridge.shared.post(VoiceBridge.cancel)
+            setStatus("请按住 🎤 说话，说完再松开", colorSub)
+            return
+        }
+        DarwinBridge.shared.post(VoiceBridge.stop)
+        micWorking = true
+        setStatus("识别翻译中…", colorPrimary)
+        let pressId = micPressId
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 75_000_000_000)
+            guard let self = self, self.micWorking, self.micPressId == pressId else {
+                return
+            }
+            self.micWorking = false
+            self.setStatus("等待语音结果超时：可能「译键」被系统关闭了，请再按住 🎤 试一次", self.colorError)
+        }
+    }
+
+    private func resetMicButton() {
+        micButton?.backgroundColor = colorKeyLight
+        micButton?.setTitleColor(colorPrimary, for: .normal)
+    }
+
+    /// App 已开始录音
+    private func onRemoteRecording() {
+        micAcked = true
+        if micHolding {
+            setStatus("🔴 正在录音…说完松开（最长 60 秒）", colorError)
+        } else {
+            // 用户已经松手了：这一段太短，取消
+            DarwinBridge.shared.post(VoiceBridge.cancel)
+            setStatus("请按住 🎤 说话，说完再松开", colorSub)
+        }
+    }
+
+    private func onRemoteFailed() {
+        micWorking = false
+        var text = "语音识别失败，请重试"
+        if hasFullAccess, let data = UIPasteboard.general.data(forPasteboardType: VoiceTransfer.errorType),
+           let message = String(data: data, encoding: .utf8), !message.isEmpty {
+            text = message
+        }
+        setStatus("🎤 \(text)", colorError)
+    }
+
+    /// 0.7 秒内没收到 App 回应：后台语音没开 → 跳到 App 开启并录音
+    private func checkMicAck(_ pressId: Int) {
+        if micAcked || pressId != micPressId {
+            return
+        }
+        micHolding = false
+        resetMicButton()
         guard let url = URL(string: "yijian://voice") else {
             return
         }
         if openMainApp(url) {
-            setStatus("已打开「译键」录音：说完点「结束」，再点左上角「◀」返回", colorPrimary)
+            setStatus("正在打开「译键」开启后台语音：说完点「结束」，再点左上角「◀」返回。之后就能直接按住 🎤 说话了", colorPrimary)
         } else {
-            setStatus("无法自动打开：请手动打开「译键」App →「🎤 语音翻译」，录完回来会自动填入", colorError)
+            setStatus("请手动打开「译键」App →「🎤 语音翻译」→ 开启后台语音，之后回来按住 🎤 说话", colorError)
         }
     }
 

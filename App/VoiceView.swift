@@ -2,9 +2,12 @@ import SwiftUI
 import AVFoundation
 import UIKit
 
-/// 录音 → Gemini 听写翻译 → 结果写入剪贴板（键盘回来后自动读取）
+/// 语音：录音 → Gemini 听写翻译 → 结果写入剪贴板（键盘自动读取）。
+/// 两种用法：
+///   1. 在 App 里点按钮录音；
+///   2. 开启「后台语音」后，键盘长按 🎤 远程控制本 App 在后台录音（百度/搜狗输入法同款思路）。
 @MainActor
-final class VoiceRecorderModel: NSObject, ObservableObject, AVAudioRecorderDelegate {
+final class VoiceRecorderModel: NSObject, ObservableObject {
     enum Phase {
         case idle, recording, working, done, failed
     }
@@ -14,105 +17,205 @@ final class VoiceRecorderModel: NSObject, ObservableObject, AVAudioRecorderDeleg
     @Published var chinese = ""
     @Published var albanian = ""
     @Published var seconds = 0
+    @Published var backgroundOn = false
 
     static let maxSeconds: TimeInterval = 60
     static let minSeconds: TimeInterval = 0.5
 
-    private var recorder: AVAudioRecorder?
+    private let recorder = BackgroundRecorder()
+    private let client = GeminiClient()
     private var timer: Timer?
     private var startedAt = Date()
-    private let client = GeminiClient()
+    /// 本次录音是否由键盘发起（完成后要通知键盘）
+    private var remote = false
+    private var bridgeReady = false
     private var fileURL: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("yijian_voice.m4a")
     }
 
-    func start() {
-        if phase == .recording || phase == .working {
+    // MARK: - 与键盘的通信
+
+    func setupBridge() {
+        if bridgeReady {
             return
         }
-        let session = AVAudioSession.sharedInstance()
-        session.requestRecordPermission { [weak self] granted in
+        bridgeReady = true
+        let bridge = DarwinBridge.shared
+        bridge.observe(VoiceBridge.start) { [weak self] in
+            self?.remoteStart()
+        }
+        bridge.observe(VoiceBridge.stop) { [weak self] in
+            self?.stop()
+        }
+        bridge.observe(VoiceBridge.cancel) { [weak self] in
+            self?.cancel()
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self = self else { return }
-                if granted {
-                    self.beginRecording()
-                } else {
-                    self.phase = .failed
-                    self.message = "没有麦克风权限：请到 设置 → 译键 → 打开「麦克风」"
-                }
+                self?.handleInterruption()
             }
         }
     }
 
-    private func beginRecording() {
+    private func handleInterruption() {
+        recorder.markStopped()
+        timer?.invalidate()
+        timer = nil
+        backgroundOn = false
+        if phase == .recording {
+            phase = .failed
+            message = "录音被来电等打断了，请重新开启"
+        }
+    }
+
+    // MARK: - 后台语音开关
+
+    /// 打开麦克风并保持运行（屏幕右上角会出现橙色圆点）
+    func ensureEngine() async -> Bool {
+        if backgroundOn && recorder.isRunning {
+            return true
+        }
+        let granted = await requestPermission()
+        if !granted {
+            phase = .failed
+            message = "没有麦克风权限：请到 设置 → 译键 → 打开「麦克风」"
+            return false
+        }
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .default, options: [])
-            try session.setActive(true)
-            try? FileManager.default.removeItem(at: fileURL)
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
-            ]
-            let r = try AVAudioRecorder(url: fileURL, settings: settings)
-            r.delegate = self
-            guard r.record(forDuration: VoiceRecorderModel.maxSeconds) else {
-                throw TranslationError("无法开始录音")
+            try recorder.startEngine()
+            backgroundOn = true
+            return true
+        } catch {
+            phase = .failed
+            message = "无法打开麦克风：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func enableBackground() {
+        Task {
+            if await ensureEngine() {
+                message = "✓ 后台语音已开启：现在回到聊天，在键盘上按住 🎤 说话即可"
             }
-            recorder = r
-            startedAt = Date()
-            seconds = 0
-            chinese = ""
-            albanian = ""
-            phase = .recording
-            message = "正在录音…说完点「结束」（最长 60 秒）"
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(tick),
-                                         userInfo: nil, repeats: true)
+        }
+    }
+
+    func disableBackground() {
+        if phase == .recording {
+            cancel()
+        }
+        recorder.stopEngine()
+        backgroundOn = false
+        message = "后台语音已关闭（键盘长按 🎤 时会再跳回来开启）"
+    }
+
+    private func requestPermission() async -> Bool {
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                cont.resume(returning: granted)
+            }
+        }
+    }
+
+    // MARK: - 录音
+
+    /// App 内点按钮录音
+    func start() {
+        Task {
+            await startCapture(remote: false)
+        }
+    }
+
+    /// 键盘按下 🎤：只有后台语音已开启时才响应（否则键盘会超时并跳转过来开启）
+    private func remoteStart() {
+        if !(backgroundOn && recorder.isRunning) {
+            return
+        }
+        Task {
+            await startCapture(remote: true)
+        }
+    }
+
+    private func startCapture(remote: Bool) async {
+        if phase == .recording || phase == .working {
+            return
+        }
+        guard await ensureEngine() else {
+            if remote {
+                reportFailure(message)
+            }
+            return
+        }
+        do {
+            try recorder.beginCapture(to: fileURL)
         } catch {
             phase = .failed
             message = "无法开始录音：\(error.localizedDescription)"
+            if remote {
+                reportFailure(message)
+            }
+            return
+        }
+        self.remote = remote
+        startedAt = Date()
+        seconds = 0
+        chinese = ""
+        albanian = ""
+        phase = .recording
+        message = remote ? "键盘正在录音…（松开 🎤 结束）" : "正在录音…说完点「结束」（最长 60 秒）"
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(tick),
+                                     userInfo: nil, repeats: true)
+        if remote {
+            DarwinBridge.shared.post(VoiceBridge.recording)
         }
     }
 
     @objc private func tick() {
-        seconds = Int(Date().timeIntervalSince(startedAt))
+        let elapsed = Date().timeIntervalSince(startedAt)
+        seconds = Int(elapsed)
+        if elapsed >= VoiceRecorderModel.maxSeconds {
+            stop()
+        }
     }
 
     func stop() {
-        guard phase == .recording, let r = recorder else {
+        guard phase == .recording else {
             return
         }
-        r.stop()   // 会触发 audioRecorderDidFinishRecording
-    }
-
-    nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        Task { @MainActor in
-            await self.finish(success: flag)
-        }
-    }
-
-    private func finish(success: Bool) async {
+        recorder.endCapture()
         timer?.invalidate()
         timer = nil
-        recorder = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        let duration = Date().timeIntervalSince(startedAt)
-        if !success {
-            phase = .failed
-            message = "录音失败，请重试"
+        Task {
+            await process()
+        }
+    }
+
+    func cancel() {
+        guard phase == .recording else {
             return
         }
+        recorder.endCapture()
+        timer?.invalidate()
+        timer = nil
+        phase = .idle
+        message = "录音太短或已取消"
+    }
+
+    private func process() async {
+        let duration = Date().timeIntervalSince(startedAt)
         if duration < VoiceRecorderModel.minSeconds {
             phase = .idle
             message = "录音太短，已取消"
             return
         }
-        guard let data = try? Data(contentsOf: fileURL) else {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
             phase = .failed
             message = "读取录音文件失败，请重试"
+            if remote {
+                reportFailure(message)
+            }
             return
         }
         phase = .working
@@ -125,15 +228,26 @@ final class VoiceRecorderModel: NSObject, ObservableObject, AVAudioRecorderDeleg
             albanian = result.albanianText
             putOnPasteboard(result)
             phase = .done
-            let from = result.sourceLang == LangCode.albanian ? "听到阿尔巴尼亚语" :
+            let heard = result.sourceLang == LangCode.albanian ? "听到阿尔巴尼亚语" :
                 (result.sourceLang == LangCode.chinese ? "听到中文" : "听到外语")
-            message = "✓ \(from)。结果已准备好：请点屏幕左上角「◀」返回聊天，键盘里会自动出现中文"
+            if remote {
+                DarwinBridge.shared.post(VoiceBridge.done)
+                message = "✓ \(heard)，结果已发给键盘"
+            } else {
+                message = "✓ \(heard)。请点屏幕左上角「◀」返回聊天，键盘里会自动出现中文"
+            }
         } catch let e as TranslationError {
             phase = .failed
             message = e.message
+            if remote {
+                reportFailure(e.message)
+            }
         } catch {
             phase = .failed
             message = error.localizedDescription
+            if remote {
+                reportFailure(message)
+            }
         }
     }
 
@@ -145,6 +259,15 @@ final class VoiceRecorderModel: NSObject, ObservableObject, AVAudioRecorderDeleg
         let expiry = Date().addingTimeInterval(VoiceTransfer.maxAgeSeconds)
         UIPasteboard.general.setItems([item], options: [.expirationDate: expiry])
     }
+
+    /// 把错误提示交给键盘显示
+    private func reportFailure(_ text: String) {
+        if let data = text.data(using: .utf8) {
+            let expiry = Date().addingTimeInterval(60)
+            UIPasteboard.general.setItems([[VoiceTransfer.errorType: data]], options: [.expirationDate: expiry])
+        }
+        DarwinBridge.shared.post(VoiceBridge.failed)
+    }
 }
 
 struct VoiceView: View {
@@ -152,12 +275,14 @@ struct VoiceView: View {
     var onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             HStack {
                 Text("🎤 语音翻译").font(.title2.bold())
                 Spacer()
                 Button("关闭") {
-                    model.stop()
+                    if model.phase == .recording {
+                        model.cancel()
+                    }
                     onClose()
                 }
             }
@@ -166,6 +291,29 @@ struct VoiceView: View {
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            // 后台语音开关
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Circle()
+                        .fill(model.backgroundOn ? Color.green : Color.gray)
+                        .frame(width: 10, height: 10)
+                    Text(model.backgroundOn ? "后台语音：已开启" : "后台语音：未开启").font(.subheadline.bold())
+                    Spacer()
+                    Button(model.backgroundOn ? "关闭" : "开启") {
+                        if model.backgroundOn {
+                            model.disableBackground()
+                        } else {
+                            model.enableBackground()
+                        }
+                    }
+                }
+                Text("开启后回到聊天，在键盘上按住「🎤」说话、松开结束，不用再跳过来。开启期间屏幕右上角会有橙色麦克风圆点（只有按住 🎤 时才真正录音）。手机重启或被系统清理后需要重新开启。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .padding()
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
 
             Text(model.message)
                 .font(.body)
@@ -197,11 +345,11 @@ struct VoiceView: View {
             }) {
                 VStack(spacing: 6) {
                     Image(systemName: model.phase == .recording ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 44))
+                        .font(.system(size: 40))
                     Text(buttonTitle).font(.headline)
                 }
                 .foregroundColor(.white)
-                .frame(width: 180, height: 180)
+                .frame(width: 160, height: 160)
                 .background(Circle().fill(model.phase == .recording ? Color.red : Color.blue))
             }
             .disabled(model.phase == .working)

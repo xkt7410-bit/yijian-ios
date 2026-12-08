@@ -60,6 +60,8 @@ enum VoicePrompts {
 /// 剪贴板里同时放：纯文本（中文，方便直接粘贴）+ 自定义类型（JSON，含中阿两版和一个 id）
 enum VoiceTransfer {
     static let pasteboardType = "com.yijian.voice-result"
+    /// 后台识别失败时，错误提示（UTF-8 文本）放在这个类型里
+    static let errorType = "com.yijian.voice-error"
     static let plainTextType = "public.utf8-plain-text"
     /// 结果有效期：10 分钟内回到键盘才自动填入
     static let maxAgeSeconds: Double = 600
