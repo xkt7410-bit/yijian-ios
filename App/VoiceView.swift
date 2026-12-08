@@ -189,9 +189,16 @@ final class VoiceRecorderModel: NSObject, ObservableObject {
         recorder.endCapture()
         timer?.invalidate()
         timer = nil
+        releaseMicrophone()
         Task {
             await process()
         }
+    }
+
+    /// 录完就关闭麦克风（键盘不再远程录音，不需要后台常开）
+    private func releaseMicrophone() {
+        recorder.stopEngine()
+        backgroundOn = false
     }
 
     func cancel() {
@@ -201,6 +208,7 @@ final class VoiceRecorderModel: NSObject, ObservableObject {
         recorder.endCapture()
         timer?.invalidate()
         timer = nil
+        releaseMicrophone()
         phase = .idle
         message = "录音太短或已取消"
     }
@@ -293,29 +301,6 @@ struct VoiceView: View {
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            // 后台语音开关
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Circle()
-                        .fill(model.backgroundOn ? Color.green : Color.gray)
-                        .frame(width: 10, height: 10)
-                    Text(model.backgroundOn ? "后台语音：已开启" : "后台语音：未开启").font(.subheadline.bold())
-                    Spacer()
-                    Button(model.backgroundOn ? "关闭" : "开启") {
-                        if model.backgroundOn {
-                            model.disableBackground()
-                        } else {
-                            model.enableBackground()
-                        }
-                    }
-                }
-                Text("开启后回到聊天，在键盘上按住「🎤」说话、松开结束，不用再跳过来。开启期间屏幕右上角会有橙色麦克风圆点（只有按住 🎤 时才真正录音）。手机重启或被系统清理后需要重新开启。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            .padding()
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
 
             Text(model.message)
                 .font(.body)

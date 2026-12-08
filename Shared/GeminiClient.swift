@@ -23,16 +23,21 @@ final class GeminiClient {
         session = URLSession(configuration: config)
     }
 
-    func translateText(_ inputText: String, apiKey: String, modelName: String) async throws -> TranslationResult {
+    /// - foreignTarget：原文是中文时译成哪种外语（sq 阿尔巴尼亚语 / en 英语）；原文是阿语或英语时一律译成中文
+    func translateText(_ inputText: String, apiKey: String, modelName: String,
+                       foreignTarget: String = LangCode.albanian) async throws -> TranslationResult {
         let cleanKey = apiKey.trimmed
         if cleanKey.isEmpty {
             throw TranslationError("还没有保存 API Key：请点键盘右上角 ⚙️，从剪贴板粘贴 Key")
         }
         let cleanText = inputText.trimmed
         if cleanText.isEmpty {
-            throw TranslationError("请先粘贴或读取要翻译的文字")
+            throw TranslationError("没有要翻译的文字：先在聊天框里打字，再点「读取并译」")
         }
-        let targetLang = LanguageDetector.decideTarget(cleanText)
+        var targetLang = LanguageDetector.decideTarget(cleanText)
+        if targetLang == LangCode.albanian && foreignTarget == LangCode.english {
+            targetLang = LangCode.english
+        }
         let payload = TranslationPrompts.buildTranslatePayload(cleanText, targetLang: targetLang)
         return try await executeSingleRequest(requestType: "文字", apiKey: cleanKey, modelName: modelName,
                                               payload: payload) { body, durationMs, model in
@@ -163,7 +168,7 @@ final class GeminiClient {
             throw TranslationError("没有可翻译的内容")
         }
         var sourceLang = ((json["sourceLang"] as? String) ?? "").lowercased()
-        if targetLang == LangCode.albanian {
+        if targetLang == LangCode.albanian || targetLang == LangCode.english {
             sourceLang = LangCode.chinese
         } else if sourceLang != LangCode.albanian && sourceLang != LangCode.english {
             sourceLang = LanguageDetector.guessSource(sourceText, target: targetLang)
