@@ -8,10 +8,19 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    # 同时向 Apple 芯片 Mac 和 Intel Mac 排队，哪个先拿到机器都能产出 IPA（arm64 机器有时排队很久）
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -52,7 +61,7 @@ jobs:
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: YiJian-unsigned-ipa
+          name: YiJian-unsigned-ipa-${{ matrix.runner }}
           path: YiJian-unsigned.ipa
           retention-days: 30
 
@@ -60,6 +69,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: build-log-${{ matrix.runner }}
           path: build.log
           if-no-files-found: ignore
