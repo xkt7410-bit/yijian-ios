@@ -42,4 +42,5 @@ targets:
         PRODUCT_NAME: YiJianKeyboard
         PRODUCT_BUNDLE_IDENTIFIER: com.yijian.translate.keyboard
         INFOPLIST_FILE: Keyboard/Info.plist
-        APPLICATION_EXTENSION_API_ONLY: YES
+        # 键盘上的 🎤 需要通过响应链拿到 UIApplication 打开主 App（yijian://voice），所以不能限定为"仅扩展 API"
+        APPLICATION_EXTENSION_API_ONLY: NO

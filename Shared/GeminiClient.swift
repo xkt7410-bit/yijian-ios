@@ -41,6 +41,46 @@ final class GeminiClient {
         }
     }
 
+    /// 语音：录音文件 → 听写 + 同时输出中文版和阿语版
+    func translateAudio(_ audio: Data, mimeType: String, apiKey: String, modelName: String) async throws -> VoiceResult {
+        let cleanKey = apiKey.trimmed
+        if cleanKey.isEmpty {
+            throw TranslationError("还没有保存 API Key：请先在本页上方填写 Key 并点「保存并测试」")
+        }
+        if audio.isEmpty {
+            throw TranslationError("录音是空的，请重试")
+        }
+        let payload = VoicePrompts.buildPayload(audioBase64: audio.base64EncodedString(), mimeType: mimeType)
+        return try await executeSingleRequest(requestType: "语音", apiKey: cleanKey, modelName: modelName,
+                                              payload: payload) { body, _, _ in
+            try GeminiClient.parseVoice(body)
+        }
+    }
+
+    static func parseVoice(_ data: Data) throws -> VoiceResult {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw TranslationError("解析语音结果失败，请重试")
+        }
+        if let feedback = root["promptFeedback"] as? [String: Any],
+           let reason = feedback["blockReason"] as? String, !reason.isEmpty {
+            throw TranslationError("内容被 Gemini 安全策略拦截（\(reason)）")
+        }
+        let candidateText = extractCandidateText(root)
+        guard let jsonData = candidateText.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
+            throw TranslationError("模型返回的不是有效 JSON，请重试")
+        }
+        let zh = ((json["chineseText"] as? String) ?? "").trimmed
+        let sq = ((json["albanianText"] as? String) ?? "").trimmed
+        let isEmpty = (json["isEmpty"] as? Bool) ?? false
+        if isEmpty || zh.isEmpty {
+            throw TranslationError("没听清，请靠近手机再说一遍")
+        }
+        return VoiceResult(sourceLang: ((json["sourceLang"] as? String) ?? "").lowercased(),
+                           sourceText: ((json["sourceText"] as? String) ?? "").trimmed,
+                           chineseText: zh, albanianText: sq)
+    }
+
     // MARK: - 单次请求
 
     private func executeSingleRequest<T>(requestType: String, apiKey: String, modelName: String,

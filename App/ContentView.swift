@@ -7,7 +7,8 @@ private let enableSteps: [String] = [
     "在键盘列表里点「译键」，打开「允许完全访问」（不打开就无法联网翻译、无法读剪贴板）。",
     "回到本页点「复制 Key」。",
     "在任意聊天框里按住 🌐 切换到「译键」，点右上角 ⚙️ →「粘贴 Key」。键盘和本 App 的存储是分开的，所以键盘里必须单独粘贴一次。",
-    "使用：「粘贴」或「读取输入框」→「转换」→「上屏」/「替换原文」，或「复制」后自己粘贴。"
+    "使用：「粘贴」或「读取输入框」→「转换」→「上屏」/「替换原文」，或「复制」后自己粘贴。",
+    "语音：键盘上点「🎤 语音」会跳到本 App 自动录音（第一次请允许麦克风），说完点「结束」，再点左上角「◀」返回聊天，键盘里会自动出现中文；按「中⇄Shqip」可切到阿语。"
 ]
 
 struct ContentView: View {
@@ -19,6 +20,8 @@ struct ContentView: View {
     @State private var status = ""
     @State private var statusIsError = false
     @State private var testing = false
+    @State private var showVoice = false
+    @StateObject private var voiceModel = VoiceRecorderModel()
 
     private let client = GeminiClient()
 
@@ -29,6 +32,9 @@ struct ContentView: View {
                     Text("中文 → 阿尔巴尼亚语（Shqip）\n阿尔巴尼亚语 / 英语 → 中文")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+                    Button("🎤 语音翻译（说中文或阿语）") {
+                        showVoice = true
+                    }
                 }
 
                 Section(header: Text("① 在系统中启用键盘")) {
@@ -94,6 +100,18 @@ struct ContentView: View {
         }
         .navigationViewStyle(.stack)
         .onAppear(perform: loadSettings)
+        // 键盘上点 🎤 会打开 yijian://voice：直接进入录音页并开始录音
+        .onOpenURL { url in
+            if url.scheme == "yijian" && url.host == "voice" {
+                showVoice = true
+                voiceModel.start()
+            }
+        }
+        .fullScreenCover(isPresented: $showVoice) {
+            VoiceView(model: voiceModel) {
+                showVoice = false
+            }
+        }
     }
 
     private func loadSettings() {

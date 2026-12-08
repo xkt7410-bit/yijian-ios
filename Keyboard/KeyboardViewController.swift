@@ -19,6 +19,9 @@ final class KeyboardViewController: UIInputViewController {
         didSet { restoreButton.isHidden = lastSource.isEmpty }
     }
     private var translating = false
+    /// 同一段内容的中文版 / 阿语版（键：zh / sq），供「中⇄Shqip」即时切换
+    private var versions: [String: String] = [:]
+    private let lastVoiceIdKey = "last_voice_id"
 
     // MARK: - 颜色
 
@@ -61,7 +64,14 @@ final class KeyboardViewController: UIInputViewController {
         buildMainView()
         buildSettingsView()
         settingsStack.isHidden = true
-        setStatus("粘贴或读取输入框文字后，点「转换」", colorSub)
+        setStatus("粘贴或读取输入框文字后，点「转换」；点 🎤 可语音输入", colorSub)
+        // 从「译键」App 录音回来时，检查剪贴板里的语音结果
+        NotificationCenter.default.addObserver(self, selector: #selector(hostWillEnterForeground),
+                                               name: .NSExtensionHostWillEnterForeground, object: nil)
+    }
+
+    @objc private func hostWillEnterForeground() {
+        checkVoiceResult()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -77,6 +87,7 @@ final class KeyboardViewController: UIInputViewController {
         } else if !SettingsStore.load().hasApiKey {
             setStatus("还没有 API Key：点右上角 ⚙️，从剪贴板粘贴 Key", colorError)
         }
+        checkVoiceResult()
     }
 
     override func viewWillLayoutSubviews() {
@@ -146,11 +157,13 @@ final class KeyboardViewController: UIInputViewController {
         // 第二行：转换占两份宽度
         translateButton = makeKey("转 换", bg: colorPrimary, fg: .white, action: #selector(translateTapped))
         translateButton.titleLabel?.font = .boldSystemFont(ofSize: 17)
+        let toggleButton = makeKey("中⇄Shqip", bg: colorKeyLight, fg: colorPrimary, action: #selector(toggleLanguage))
         let commitButton = makeKey("上屏", bg: .systemGreen, fg: .white, action: #selector(commitText))
         let replaceButton = makeKey("替换原文", bg: colorKey, fg: .label, action: #selector(replaceHost))
-        let row2 = makeRow([translateButton, commitButton, replaceButton], equal: false)
-        translateButton.widthAnchor.constraint(equalTo: commitButton.widthAnchor, multiplier: 2).isActive = true
-        replaceButton.widthAnchor.constraint(equalTo: commitButton.widthAnchor).isActive = true
+        let row2 = makeRow([translateButton, toggleButton, commitButton, replaceButton], equal: false)
+        translateButton.widthAnchor.constraint(equalTo: commitButton.widthAnchor, multiplier: 1.5).isActive = true
+        toggleButton.widthAnchor.constraint(equalTo: commitButton.widthAnchor, multiplier: 1.2).isActive = true
+        replaceButton.widthAnchor.constraint(equalTo: commitButton.widthAnchor, multiplier: 1.2).isActive = true
 
         // 第三行：🌐 是苹果强制要求的"切换键盘"键
         nextKeyboardButton = makeKey("🌐", bg: colorKey, fg: .label, action: nil)
@@ -158,7 +171,9 @@ final class KeyboardViewController: UIInputViewController {
         let backspace = makeKey("⌫ 退格", bg: colorKey, fg: .label, action: #selector(backspaceTapped))
         let enter = makeKey("⏎ 发送", bg: colorKey, fg: .label, action: #selector(enterTapped))
         let hide = makeKey("收起 ⌄", bg: colorKey, fg: .label, action: #selector(hideTapped))
-        let row3 = makeRow([nextKeyboardButton, backspace, enter, hide], equal: false)
+        let mic = makeKey("🎤 语音", bg: colorKeyLight, fg: colorPrimary, action: #selector(micTapped))
+        let row3 = makeRow([nextKeyboardButton, mic, backspace, enter, hide], equal: false)
+        mic.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
         backspace.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
         hide.widthAnchor.constraint(equalTo: enter.widthAnchor).isActive = true
         nextKeyboardButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
@@ -314,6 +329,17 @@ final class KeyboardViewController: UIInputViewController {
             let result = try await client.translateText(source, apiKey: settings.apiKey, modelName: settings.modelName)
             lastSource = source
             content = result.translatedText
+            var v: [String: String] = [:]
+            if result.targetLang == LangCode.albanian {
+                v[LangCode.chinese] = source
+                v[LangCode.albanian] = result.translatedText
+            } else {
+                v[LangCode.chinese] = result.translatedText
+                if result.sourceLang == LangCode.albanian {
+                    v[LangCode.albanian] = source
+                }
+            }
+            versions = v
             let seconds = String(format: "%.1f", Double(result.durationMs) / 1000)
             setStatus("✓ \(result.directionLabel) · \(seconds)s · \(result.modelName)", colorOK)
         } catch let e as TranslationError {
@@ -326,6 +352,92 @@ final class KeyboardViewController: UIInputViewController {
         } catch {
             setStatus("翻译失败：\(error.localizedDescription)", colorError)
         }
+    }
+
+    // MARK: - 中⇄Shqip 切换
+
+    /// 在同一段内容的中文版和阿语版之间切换；没有现成的另一版本时，按规则翻译一次补齐
+    @objc private func toggleLanguage() {
+        let current = content.trimmed
+        if current.isEmpty {
+            setStatus("输入框是空的：先粘贴、读取或语音输入", colorError)
+            return
+        }
+        if let zh = versions[LangCode.chinese], let sq = versions[LangCode.albanian] {
+            if current == zh.trimmed {
+                showVersion(sq, label: "Shqip（阿尔巴尼亚语）")
+                return
+            }
+            if current == sq.trimmed {
+                showVersion(zh, label: "中文")
+                return
+            }
+        }
+        // 内容被改过 / 只有一种版本：中文→阿语，阿语/英语→中文
+        Task { await doTranslate() }
+    }
+
+    private func showVersion(_ text: String, label: String) {
+        content = text
+        lastSource = ""
+        setStatus("当前显示：\(label)。再按「中⇄Shqip」切回", colorOK)
+    }
+
+    // MARK: - 🎤 语音（键盘不能用麦克风，跳到「译键」App 录音）
+
+    @objc private func micTapped() {
+        guard let url = URL(string: "yijian://voice") else {
+            return
+        }
+        if openMainApp(url) {
+            setStatus("已打开「译键」录音：说完点「结束」，再点左上角「◀」返回", colorPrimary)
+        } else {
+            setStatus("无法自动打开：请手动打开「译键」App →「🎤 语音翻译」，录完回来会自动填入", colorError)
+        }
+    }
+
+    /// 键盘扩展没有 openURL 接口：沿响应链找到宿主的 UIApplication 来打开主 App
+    private func openMainApp(_ url: URL) -> Bool {
+        var responder: UIResponder? = self
+        while let r = responder {
+            if let app = r as? UIApplication {
+                app.open(url, options: [:], completionHandler: nil)
+                return true
+            }
+            responder = r.next
+        }
+        return false
+    }
+
+    /// 读取「译键」App 放进剪贴板的语音结果（只读一次、10 分钟内有效）
+    private func checkVoiceResult() {
+        if !hasFullAccess {
+            return
+        }
+        let board = UIPasteboard.general
+        guard board.contains(pasteboardTypes: [VoiceTransfer.pasteboardType]),
+              let data = board.data(forPasteboardType: VoiceTransfer.pasteboardType),
+              let payload = VoiceTransfer.decode(data) else {
+            return
+        }
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: lastVoiceIdKey) == payload.id {
+            return
+        }
+        if Date().timeIntervalSince1970 - payload.timestamp > VoiceTransfer.maxAgeSeconds {
+            return
+        }
+        defaults.set(payload.id, forKey: lastVoiceIdKey)
+        content = payload.chinese
+        lastSource = ""
+        var v: [String: String] = [LangCode.chinese: payload.chinese]
+        if !payload.albanian.isEmpty {
+            v[LangCode.albanian] = payload.albanian
+        }
+        versions = v
+        let heard = payload.sourceLang == LangCode.albanian ? "阿尔巴尼亚语" :
+            (payload.sourceLang == LangCode.chinese ? "中文" : "外语")
+        setStatus("🎤 听到\(heard)，已转成中文。按「中⇄Shqip」可切到阿语", colorOK)
     }
 
     @objc private func pasteFromClipboard() {
