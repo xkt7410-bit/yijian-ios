@@ -1,0 +1,149 @@
+import SwiftUI
+import UIKit
+
+private let enableSteps: [String] = [
+    "在下面填写 Google AI Studio API Key，点「保存并测试」，确认能正常翻译。",
+    "打开 iPhone「设置」→ 通用 → 键盘 → 键盘 → 添加新键盘…，选择「译键」。",
+    "在键盘列表里点「译键」，打开「允许完全访问」（不打开就无法联网翻译、无法读剪贴板）。",
+    "回到本页点「复制 Key」。",
+    "在任意聊天框里按住 🌐 切换到「译键」，点右上角 ⚙️ →「粘贴 Key」。键盘和本 App 的存储是分开的，所以键盘里必须单独粘贴一次。",
+    "使用：「粘贴」或「读取输入框」→「转换」→「上屏」/「替换原文」，或「复制」后自己粘贴。"
+]
+
+struct ContentView: View {
+    @State private var apiKey: String = ""
+    @State private var modelName: String = ModelConfig.defaultModel
+    @State private var showKey = false
+    @State private var testInput = "你好，明天下午三点见可以吗？😊"
+    @State private var testOutput = ""
+    @State private var status = ""
+    @State private var statusIsError = false
+    @State private var testing = false
+
+    private let client = GeminiClient()
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    Text("中文 → 阿尔巴尼亚语（Shqip）\n阿尔巴尼亚语 / 英语 → 中文")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+
+                Section(header: Text("① 在系统中启用键盘")) {
+                    ForEach(Array(enableSteps.enumerated()), id: \.offset) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("\(item.offset + 1)")
+                                .font(.caption.bold())
+                                .foregroundColor(.white)
+                                .frame(width: 20, height: 20)
+                                .background(Circle().fill(Color.blue))
+                            Text(item.element).font(.subheadline)
+                        }
+                    }
+                    Button("打开 iPhone 设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                }
+
+                Section(header: Text("② Gemini API 配置"),
+                        footer: Text("默认 \(ModelConfig.defaultModel)；禁止使用已下线模型：\(ModelConfig.deprecated.joined(separator: "、"))")) {
+                    HStack {
+                        if showKey {
+                            TextField("AIza…", text: $apiKey)
+                                .textInputAutocapitalization(.never)
+                                .disableAutocorrection(true)
+                        } else {
+                            SecureField("AIza…", text: $apiKey)
+                        }
+                        Button(showKey ? "隐藏" : "显示") { showKey.toggle() }
+                            .buttonStyle(.borderless)
+                    }
+                    Picker("模型", selection: $modelName) {
+                        ForEach(ModelConfig.recommended, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    Button("复制 Key（去键盘 ⚙️ 里粘贴）") { copyKey() }
+                        .disabled(apiKey.trimmed.isEmpty)
+                }
+
+                Section(header: Text("③ 测试翻译"),
+                        footer: Text("点「保存并测试」会先保存，再读回保存的配置去测试。")) {
+                    TextEditor(text: $testInput)
+                        .frame(minHeight: 80)
+                    Button(testing ? "请求中…" : "保存并测试") {
+                        Task { await runTest() }
+                    }
+                    .disabled(testing)
+                    if !status.isEmpty {
+                        Text(status)
+                            .font(.footnote)
+                            .foregroundColor(statusIsError ? .red : .green)
+                    }
+                    if !testOutput.isEmpty {
+                        Text(testOutput)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle("译键 · 翻译输入法")
+        }
+        .navigationViewStyle(.stack)
+        .onAppear(perform: loadSettings)
+    }
+
+    private func loadSettings() {
+        let s = SettingsStore.load()
+        apiKey = s.apiKey
+        modelName = ModelConfig.recommended.contains(s.modelName) ? s.modelName : ModelConfig.defaultModel
+    }
+
+    private func copyKey() {
+        let key = apiKey.trimmed
+        if key.isEmpty {
+            return
+        }
+        UIPasteboard.general.string = key
+        status = "已复制 Key。现在去聊天框切换到「译键」，点 ⚙️ →「粘贴 Key」"
+        statusIsError = false
+    }
+
+    private func runTest() async {
+        let key = apiKey.trimmed
+        if key.isEmpty {
+            status = "请先填写 API Key"
+            statusIsError = true
+            return
+        }
+        SettingsStore.save(AppSettings(apiKey: key, modelName: modelName))
+        let stored = SettingsStore.load()
+        if !stored.hasApiKey {
+            status = "保存后读回的 Key 为空，保存没有成功"
+            statusIsError = true
+            return
+        }
+        testing = true
+        testOutput = ""
+        status = "已保存并读回（\(stored.summary)），请求中…"
+        statusIsError = false
+        defer { testing = false }
+        do {
+            let result = try await client.translateText(testInput, apiKey: stored.apiKey, modelName: stored.modelName)
+            testOutput = result.translatedText
+            let log = client.lastLog?.summary ?? ""
+            status = "✓ \(result.directionLabel)\n\(log)"
+            statusIsError = false
+        } catch let e as TranslationError {
+            let log = client.lastLog?.summary ?? ""
+            status = log.isEmpty ? e.message : "\(e.message)\n\(log)"
+            statusIsError = true
+        } catch {
+            status = error.localizedDescription
+            statusIsError = true
+        }
+    }
+}

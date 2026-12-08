@@ -1,0 +1,45 @@
+# XcodeGen 工程描述：GitHub Actions 上运行 `xcodegen generate` 生成 YiJian.xcodeproj
+# 两个 target：
+#   YiJian          主 App（使用说明 + 测试翻译）
+#   YiJianKeyboard  键盘扩展（翻译输入法本体）
+name: YiJian
+options:
+  bundleIdPrefix: com.yijian
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  YiJian:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: YiJian
+        PRODUCT_BUNDLE_IDENTIFIER: com.yijian.translate
+        INFOPLIST_FILE: App/Info.plist
+    dependencies:
+      - target: YiJianKeyboard
+        embed: true
+    scheme: {}
+  YiJianKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Keyboard
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: YiJianKeyboard
+        PRODUCT_BUNDLE_IDENTIFIER: com.yijian.translate.keyboard
+        INFOPLIST_FILE: Keyboard/Info.plist
+        APPLICATION_EXTENSION_API_ONLY: YES

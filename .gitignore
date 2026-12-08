@@ -1,0 +1,6 @@
+# XcodeGen 生成物与编译产物（都在云端生成，不需要提交）
+*.xcodeproj/
+build/
+Payload/
+*.ipa
+.DS_Store

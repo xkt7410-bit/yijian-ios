@@ -1,0 +1,65 @@
+# 在 GitHub 的云端 Mac 上编译「未签名」IPA，供 Windows 上的 Sideloadly 用免费 Apple ID 签名安装。
+# 触发：推送到 main 分支，或在 GitHub 网页 Actions 页面手动点 "Run workflow"。
+# 产物：Actions 运行页面底部的 Artifacts → YiJian-unsigned-ipa（下载后是 zip，里面是 YiJian-unsigned.ipa）
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (no code signing)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project YiJian.xcodeproj \
+            -scheme YiJian \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee build.log
+
+      - name: Package IPA
+        run: |
+          APP=build/Build/Products/Release-iphoneos/YiJian.app
+          ls -la "$APP" "$APP/PlugIns"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry YiJian-unsigned.ipa Payload
+          ls -la YiJian-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: YiJian-unsigned-ipa
+          path: YiJian-unsigned.ipa
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
