@@ -165,8 +165,10 @@ final class VoiceRecorderModel: NSObject, ObservableObject {
         phase = .recording
         message = remote ? "键盘正在录音…（松开 🎤 结束）" : "正在录音…说完点「结束」（最长 60 秒）"
         timer?.invalidate()
-        timer = Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(tick),
-                                     userInfo: nil, repeats: true)
+        // 明确加到主线程的 RunLoop（在 async 函数里用 scheduledTimer 可能不触发）
+        let t = Timer(timeInterval: 0.5, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
         if remote {
             DarwinBridge.shared.post(VoiceBridge.recording)
         }
