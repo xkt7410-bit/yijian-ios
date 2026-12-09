@@ -93,7 +93,7 @@ final class KeyboardViewController: UIInputViewController {
             heightConstraint = c
         }
         if !hasFullAccess {
-            setStatus("请先到 设置 → 通用 → 键盘 → 键盘 → 译键，打开「允许完全访问」，否则无法联网", colorError)
+            setStatus("请先到 设置 → 通用 → 键盘 → 键盘 → YiJian，打开「允许完全访问」，否则无法联网", colorError)
         } else if !SettingsStore.load().hasApiKey {
             setStatus("还没有 API Key：点左上角 ⚙️，从剪贴板粘贴 Key", colorError)
         }
@@ -410,7 +410,7 @@ final class KeyboardViewController: UIInputViewController {
             return nil
         }
         if !hasFullAccess {
-            setStatus("没有联网权限：请到 设置 → 通用 → 键盘 → 键盘 → 译键，打开「允许完全访问」", colorError)
+            setStatus("没有联网权限：请到 设置 → 通用 → 键盘 → 键盘 → YiJian，打开「允许完全访问」", colorError)
             return nil
         }
         // 已经有现成的版本就直接显示，不重复请求
@@ -706,7 +706,7 @@ final class KeyboardViewController: UIInputViewController {
         if hasFullAccess {
             setSettingsStatus("如果还没有 Key：先复制 API Key，再点「粘贴 Key」", colorSub)
         } else {
-            setSettingsStatus("⚠️ 还没有打开「允许完全访问」：键盘无法联网，也读不了剪贴板。\n请到 设置 → 通用 → 键盘 → 键盘 → 译键 打开。", colorError)
+            setSettingsStatus("⚠️ 还没有打开「允许完全访问」：键盘无法联网，也读不了剪贴板。\n请到 设置 → 通用 → 键盘 → 键盘 → YiJian 打开。", colorError)
         }
     }
 

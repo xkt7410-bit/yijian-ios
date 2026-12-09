@@ -251,7 +251,7 @@ final class GeminiClient {
         case .cannotFindHost, .dnsLookupFailed:
             return "无法连接 Google 服务器（域名解析失败），请检查手机网络"
         case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
-            return "系统不允许联网（\(e.code.rawValue)）：请到 设置 → 译键 → 无线数据，选「无线局域网与蜂窝网络」；并确认手机有网、需要的话开着 VPN"
+            return "系统不允许联网（\(e.code.rawValue)）：请到 设置 → YiJian → 无线数据，选「无线局域网与蜂窝网络」；并确认手机有网、需要的话开着 VPN"
         case .cannotConnectToHost, .networkConnectionLost:
             return "无法连接 Google 服务器，请检查手机网络或代理"
         case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,

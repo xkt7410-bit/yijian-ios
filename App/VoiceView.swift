@@ -79,7 +79,7 @@ final class VoiceRecorderModel: NSObject, ObservableObject {
         let granted = await requestPermission()
         if !granted {
             phase = .failed
-            message = "没有麦克风权限：请到 设置 → 译键 → 打开「麦克风」"
+            message = "没有麦克风权限：请到 设置 → YiJian → 打开「麦克风」"
             return false
         }
         do {
