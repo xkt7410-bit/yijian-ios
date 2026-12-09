@@ -134,6 +134,7 @@ final class KeyboardViewController: UIInputViewController {
         backspaceButton.addTarget(self, action: #selector(backspaceTapped), for: .touchUpInside)
         // 退格支持长按连续删除
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(backspaceLongPress(_:)))
+        longPress.minimumPressDuration = 0.3
         backspaceButton.addGestureRecognizer(longPress)
 
         let spacer = UIView()
@@ -330,9 +331,10 @@ final class KeyboardViewController: UIInputViewController {
         readTranslateReplace(foreign: LangCode.english)
     }
 
-    /// 一键：读取聊天框里的中文 → 译成 foreign（阿语 / 英语）→ 替换聊天框里的原文
+    /// 一键：读取聊天框里的中文 → 译成 foreign（阿语 / 英语）→ 替换聊天框里的原文。
+    /// 聊天框里还是上一次替换进去的译文时，改用当时的原中文重新翻译（阿语 ⇄ 英语 来回切换）。
     private func readTranslateReplace(foreign: String) {
-        if translating {
+        if translating || clearing {
             return
         }
         let text = hostText()
@@ -340,23 +342,29 @@ final class KeyboardViewController: UIInputViewController {
             setStatus("聊天框里没有文字：先用其他键盘打中文，再切回译键点「中文→\(foreignShortName(foreign))」", colorError)
             return
         }
-        if !KeyboardViewController.isMostlyChinese(text) {
+        var original = text
+        let switching = !hostOriginal.isEmpty && text.trimmed == hostReplacement.trimmed
+        if switching {
+            original = hostOriginal
+        } else if !KeyboardViewController.isMostlyChinese(text) {
             setStatus("聊天框里不是中文，没有替换。看外语消息请点「翻译」", colorError)
             return
         }
-        content = text
+        content = original
         lastSource = ""
         Task {
             guard let translated = await doTranslate(foreign: foreign) else {
                 return
             }
             // 翻译期间聊天框被改动过（比如切了聊天），就不替换，避免填错地方
-            if hostText() != text {
+            if hostText().trimmed != text.trimmed {
                 setStatus("聊天框内容已经变了，没有替换。译文在大输入框里", colorError)
                 return
             }
-            replaceHostText(with: translated)
-            hostOriginal = text
+            clearing = true
+            await replaceHostText(with: translated)
+            clearing = false
+            hostOriginal = original
             hostReplacement = translated
             restoreButton.isHidden = false
             setStatus("✓ 已替换成\(foreignShortName(foreign))。确认无误后点 App 的发送箭头；不满意点「↶ 原文」", colorOK)
@@ -512,31 +520,66 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 清空聊天框里的文字（iOS 只告诉键盘光标附近的一段，特别长的内容可能要多点一次）
+    /// 正在清空聊天框（清空过程中不响应翻译键，避免填错）
+    private var clearing = false
+
+    /// 清空聊天框里的全部文字
     @objc private func clearHostText() {
+        if clearing {
+            return
+        }
         if hostText().isEmpty {
             setStatus("聊天框已经是空的", colorSub)
             return
         }
-        replaceHostText(with: "")
-        hostOriginal = ""
-        hostReplacement = ""
-        setStatus("已清空聊天框（如果还有剩余，再点一次）", colorSub)
+        clearing = true
+        setStatus("正在清空聊天框…", colorSub)
+        Task {
+            await clearAllHostText()
+            clearing = false
+            hostOriginal = ""
+            hostReplacement = ""
+            setStatus(hostText().isEmpty ? "✓ 已清空聊天框" : "聊天框可能还有剩余，请再点一次「清空聊天框」", colorSub)
+        }
     }
 
-    /// 删除聊天框里光标前后的文字，再填入 text
-    private func replaceHostText(with text: String) {
-        let before = textDocumentProxy.documentContextBeforeInput ?? ""
-        let after = textDocumentProxy.documentContextAfterInput ?? ""
-        if !after.isEmpty {
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
-        }
-        let total = before.count + after.count
-        if total > 0 {
-            for _ in 0..<total {
+    /// iOS 每次只告诉键盘光标附近的一段文字：
+    /// 先把光标移到最后，删掉看得到的部分，稍等让 App 更新，再看还有没有剩余，直到删空（最多约 1 万字）。
+    private func clearAllHostText() async {
+        var deleted = 0
+        var emptyChecks = 0
+        for _ in 0..<200 {
+            let after = textDocumentProxy.documentContextAfterInput ?? ""
+            if !after.isEmpty {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                continue
+            }
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            if before.isEmpty {
+                // 连续两次看到空的才算真正删完（App 更新上下文有延迟）
+                emptyChecks += 1
+                if emptyChecks >= 2 {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                continue
+            }
+            emptyChecks = 0
+            for _ in 0..<before.count {
                 textDocumentProxy.deleteBackward()
             }
+            deleted += before.count
+            if deleted > 10_000 {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
         }
+    }
+
+    /// 清空聊天框，再填入 text
+    private func replaceHostText(with text: String) async {
+        await clearAllHostText()
         if !text.isEmpty {
             textDocumentProxy.insertText(text)
         }
@@ -563,13 +606,24 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var backspaceTimer: Timer?
+    private var backspaceTicks = 0
+
+    /// 长按退格：每 0.04 秒删一次；按住超过约 1 秒后每次删 3 个字，超过 2 秒每次删 6 个字
+    @objc private func backspaceRepeat() {
+        backspaceTicks += 1
+        let count = backspaceTicks > 50 ? 6 : (backspaceTicks > 25 ? 3 : 1)
+        for _ in 0..<count {
+            textDocumentProxy.deleteBackward()
+        }
+    }
 
     @objc private func backspaceLongPress(_ g: UILongPressGestureRecognizer) {
         switch g.state {
         case .began:
             backspaceTimer?.invalidate()
-            backspaceTimer = Timer.scheduledTimer(timeInterval: 0.08, target: self,
-                                                  selector: #selector(backspaceTapped), userInfo: nil, repeats: true)
+            backspaceTicks = 0
+            backspaceTimer = Timer.scheduledTimer(timeInterval: 0.04, target: self,
+                                                  selector: #selector(backspaceRepeat), userInfo: nil, repeats: true)
         case .ended, .cancelled, .failed:
             backspaceTimer?.invalidate()
             backspaceTimer = nil
@@ -584,14 +638,21 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func restoreSource() {
         // 刚刚替换过聊天框、且之后没再改动：把聊天框也换回原文
-        if !hostOriginal.isEmpty && hostText() == hostReplacement {
+        if !hostOriginal.isEmpty && hostText().trimmed == hostReplacement.trimmed {
+            if translating || clearing {
+                return
+            }
             let original = hostOriginal
-            replaceHostText(with: original)
             hostOriginal = ""
             hostReplacement = ""
             content = original
             lastSource = ""
-            setStatus("已把聊天框换回原文", colorSub)
+            clearing = true
+            Task {
+                await replaceHostText(with: original)
+                clearing = false
+                setStatus("已把聊天框换回原文", colorSub)
+            }
             return
         }
         hostOriginal = ""
