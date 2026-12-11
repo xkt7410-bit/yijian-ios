@@ -342,14 +342,26 @@ final class KeyboardViewController: UIInputViewController {
         if translating || clearing {
             return
         }
-        let text = hostText()
+        // 读全文要移动光标，需要一点时间；期间锁住其他按键
+        clearing = true
+        setTranslateButtonsEnabled(false)
+        setStatus("正在读取聊天框全文…", colorPrimary)
+        Task {
+            let read = await hostEditor.readAll()
+            clearing = false
+            setTranslateButtonsEnabled(true)
+            await translateAndReplace(read, foreign: foreign)
+        }
+    }
+
+    private func translateAndReplace(_ read: HostTextEditor.ReadResult, foreign: String) async {
+        let text = read.text
         if text.trimmed.isEmpty {
             setStatus("聊天框里没有文字：先用其他键盘打中文，再切回译键点「中文→\(foreignShortName(foreign))」", colorError)
             return
         }
         var original = text
-        let switching = !hostOriginal.isEmpty && text.trimmed == hostReplacement.trimmed
-        if switching {
+        if isLastReplacement(text) {
             original = hostOriginal
         } else if !KeyboardViewController.isMostlyChinese(text) {
             setStatus("聊天框里不是中文，没有替换。看外语消息请复制后点「翻译」", colorError)
@@ -357,23 +369,41 @@ final class KeyboardViewController: UIInputViewController {
         }
         content = original
         lastSource = ""
-        Task {
-            guard let translated = await doTranslate(foreign: foreign) else {
-                return
-            }
-            // 翻译期间聊天框被改动过（比如切了聊天），就不替换，避免填错地方
-            if hostText().trimmed != text.trimmed {
-                setStatus("聊天框内容已经变了，没有替换。译文在大输入框里", colorError)
-                return
-            }
-            clearing = true
-            await replaceHostText(with: translated)
-            clearing = false
-            hostOriginal = original
-            hostReplacement = translated
-            restoreButton.isHidden = false
-            setStatus("✓ 已替换成\(foreignShortName(foreign))。确认无误后点 App 的发送箭头；不满意点「↶ 原文」", colorOK)
+        let snapshot = hostText()
+        guard let translated = await doTranslate(foreign: foreign) else {
+            return
         }
+        if !read.complete {
+            setStatus("没能读到聊天框全文，所以没有替换。大框里只是读到的那部分的译文", colorError)
+            return
+        }
+        // 翻译期间聊天框被改动过（比如切了聊天），就不替换，避免填错地方
+        if hostText() != snapshot {
+            setStatus("聊天框内容已经变了，没有替换。译文在大输入框里", colorError)
+            return
+        }
+        clearing = true
+        setTranslateButtonsEnabled(false)
+        setStatus("正在替换聊天框…", colorPrimary)
+        let replaced = await replaceHostText(with: translated, expected: text)
+        clearing = false
+        setTranslateButtonsEnabled(true)
+        if !replaced {
+            setStatus("聊天框没能删干净，所以没有填入译文。译文在大框里，可长按复制；点「↶ 原文」看原文", colorError)
+            return
+        }
+        hostOriginal = original
+        hostReplacement = translated
+        restoreButton.isHidden = false
+        setStatus("✓ 已替换成\(foreignShortName(foreign))。确认无误后点 App 的发送箭头；不满意点「↶ 原文」", colorOK)
+    }
+
+    /// 聊天框里是否还是上一次替换进去的译文（分段处的空白可能有出入，比较时忽略）
+    private func isLastReplacement(_ text: String) -> Bool {
+        func squash(_ t: String) -> String {
+            return t.filter { !$0.isWhitespace }
+        }
+        return !hostOriginal.isEmpty && squash(text) == squash(hostReplacement)
     }
 
     // MARK: - 翻译剪贴板
@@ -613,6 +643,9 @@ final class KeyboardViewController: UIInputViewController {
     /// 键盘没有办法按 App 的发送按钮，只能输入一个"回车"：
     /// 回车键声明为「发送」的 App（如微信）会发出去；其余 App 不输入，避免多出空行。
     @objc private func sendTapped() {
+        if clearing {
+            return
+        }
         if textDocumentProxy.returnKeyType == .send {
             textDocumentProxy.insertText("\n")
             setStatus("已按回车发送。如果只是换行了，说明这个 App 不支持键盘发送，请点 App 的发送箭头", colorOK)
@@ -621,72 +654,42 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 正在清空聊天框（清空过程中不响应翻译键，避免填错）
+    /// 正在读取或改写聊天框（期间光标会移动，不响应其他会动聊天框的按键）
     private var clearing = false
+    private lazy var hostEditor = HostTextEditor(ProxyDocument(self))
 
     /// 清空聊天框里的全部文字
     @objc private func clearHostText() {
         if clearing {
             return
         }
-        if hostText().isEmpty {
+        if hostText().isEmpty && !textDocumentProxy.hasText {
             setStatus("聊天框已经是空的", colorSub)
             return
         }
         clearing = true
         setStatus("正在清空聊天框…", colorSub)
         Task {
-            await clearAllHostText()
+            let cleared = await hostEditor.clearAll()
             clearing = false
             hostOriginal = ""
             hostReplacement = ""
-            setStatus(hostText().isEmpty ? "✓ 已清空聊天框" : "聊天框可能还有剩余，请再点一次「清空聊天框」", colorSub)
+            setStatus(cleared && hostText().isEmpty ? "✓ 已清空聊天框" : "聊天框可能还有剩余，请再点一次「清空聊天框」", colorSub)
         }
     }
 
-    /// iOS 每次只告诉键盘光标附近的一段文字：
-    /// 先把光标移到最后，删掉看得到的部分，稍等让 App 更新，再看还有没有剩余，直到删空（最多约 1 万字）。
-    private func clearAllHostText() async {
-        var deleted = 0
-        var emptyChecks = 0
-        for _ in 0..<200 {
-            let after = textDocumentProxy.documentContextAfterInput ?? ""
-            if !after.isEmpty {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
-                try? await Task.sleep(nanoseconds: 40_000_000)
-                continue
-            }
-            let before = textDocumentProxy.documentContextBeforeInput ?? ""
-            if before.isEmpty {
-                // 连续两次看到空的才算真正删完（App 更新上下文有延迟）
-                emptyChecks += 1
-                if emptyChecks >= 2 {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 60_000_000)
-                continue
-            }
-            emptyChecks = 0
-            for _ in 0..<before.count {
-                textDocumentProxy.deleteBackward()
-            }
-            deleted += before.count
-            if deleted > 10_000 {
-                break
-            }
-            try? await Task.sleep(nanoseconds: 40_000_000)
+    /// 清空聊天框，确认删干净后再填入 text；没删干净就不填，避免新旧文字混在一起
+    private func replaceHostText(with text: String, expected: String) async -> Bool {
+        guard await hostEditor.clearAll(expected: expected) else {
+            return false
         }
-    }
-
-    /// 清空聊天框，再填入 text
-    private func replaceHostText(with text: String) async {
-        await clearAllHostText()
         if !text.isEmpty {
             textDocumentProxy.insertText(text)
         }
+        return true
     }
 
-    /// 光标前 + 光标后（iOS 只提供光标附近的一段，长文本可能读不全）
+    /// 光标附近能看到的一段（不是全文；要全文用 hostEditor.readAll()）
     private func hostText() -> String {
         let before = textDocumentProxy.documentContextBeforeInput ?? ""
         let after = textDocumentProxy.documentContextAfterInput ?? ""
@@ -703,6 +706,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func backspaceTapped() {
+        if clearing {
+            return
+        }
         textDocumentProxy.deleteBackward()
     }
 
@@ -711,6 +717,9 @@ final class KeyboardViewController: UIInputViewController {
 
     /// 长按退格：每 0.04 秒删一次；按住超过约 1 秒后每次删 3 个字，超过 2 秒每次删 6 个字
     @objc private func backspaceRepeat() {
+        if clearing {
+            return
+        }
         backspaceTicks += 1
         let count = backspaceTicks > 50 ? 6 : (backspaceTicks > 25 ? 3 : 1)
         for _ in 0..<count {
@@ -738,26 +747,42 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func restoreSource() {
-        // 刚刚替换过聊天框、且之后没再改动：把聊天框也换回原文
-        if !hostOriginal.isEmpty && hostText().trimmed == hostReplacement.trimmed {
-            if translating || clearing {
-                return
-            }
-            let original = hostOriginal
-            hostOriginal = ""
-            hostReplacement = ""
-            content = original
-            lastSource = ""
-            clearing = true
-            Task {
-                await replaceHostText(with: original)
-                clearing = false
-                setStatus("已把聊天框换回原文", colorSub)
-            }
+        if translating || clearing {
             return
         }
-        hostOriginal = ""
-        hostReplacement = ""
+        if hostOriginal.isEmpty {
+            restoreContentOnly()
+            return
+        }
+        // 刚刚替换过聊天框、且之后没再改动：把聊天框也换回原文
+        clearing = true
+        setTranslateButtonsEnabled(false)
+        setStatus("正在换回原文…", colorPrimary)
+        Task {
+            let original = hostOriginal
+            let read = await hostEditor.readAll()
+            let unchanged = read.complete && isLastReplacement(read.text)
+            var restored = false
+            if unchanged {
+                restored = await replaceHostText(with: original, expected: read.text)
+            }
+            clearing = false
+            setTranslateButtonsEnabled(true)
+            hostOriginal = ""
+            hostReplacement = ""
+            if !unchanged {
+                restoreContentOnly()
+                return
+            }
+            content = original
+            lastSource = ""
+            setStatus(restored ? "已把聊天框换回原文" : "聊天框没能删干净，没有填回原文。原文在大框里，可长按复制",
+                      restored ? colorSub : colorError)
+        }
+    }
+
+    /// 只把大输入框换回原文，不动聊天框
+    private func restoreContentOnly() {
         if lastSource.isEmpty {
             return
         }
@@ -866,5 +891,29 @@ final class KeyboardViewController: UIInputViewController {
         SettingsStore.saveModel(next)
         refreshSettingsInfo()
         setSettingsStatus("已切换模型为 \(next)", colorSub)
+    }
+}
+
+/// 把 textDocumentProxy 包装成 HostTextEditor 能操作的聊天框
+@MainActor
+private final class ProxyDocument: HostDocument {
+    private weak var controller: UIInputViewController?
+
+    init(_ controller: UIInputViewController) {
+        self.controller = controller
+    }
+
+    private var proxy: UITextDocumentProxy? { return controller?.textDocumentProxy }
+
+    var before: String { return proxy?.documentContextBeforeInput ?? "" }
+    var after: String { return proxy?.documentContextAfterInput ?? "" }
+    var hasText: Bool { return proxy?.hasText ?? false }
+
+    func move(_ offset: Int) {
+        proxy?.adjustTextPosition(byCharacterOffset: offset)
+    }
+
+    func deleteBackward() {
+        proxy?.deleteBackward()
     }
 }

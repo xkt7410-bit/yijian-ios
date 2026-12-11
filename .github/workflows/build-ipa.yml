@@ -28,6 +28,11 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Check chat box read/clear logic
+        run: |
+          swiftc -parse-as-library Keyboard/HostTextEditor.swift Tests/HostTextEditorCheck.swift -o host-text-check
+          ./host-text-check
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
