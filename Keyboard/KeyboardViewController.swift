@@ -8,7 +8,7 @@ import UIKit
 ///   │ [             翻译              ]             │
 ///   └ [🌐] [清空] [中⇄外] [   发送   ] [收起]       ┘
 /// 中文→阿语 / 中文→英语：读取聊天框 → 翻译 → 直接替换聊天框里的原文。
-/// 翻译：读取聊天框（阿语 / 英语）→ 译成中文，只显示在大输入框里，不动聊天框。
+/// 翻译：读取剪贴板（阿语 / 英语）→ 译成中文，只显示在大输入框里，不动聊天框。
 /// ⚙️ 页：从剪贴板粘贴 API Key、切换模型、清除 Key。
 final class KeyboardViewController: UIInputViewController {
 
@@ -74,7 +74,7 @@ final class KeyboardViewController: UIInputViewController {
         buildMainView()
         buildSettingsView()
         settingsStack.isHidden = true
-        setStatus("在聊天框打中文 → 点「中文→阿语 / 中文→英语」；看外语消息 → 点「翻译」", colorSub)
+        setStatus("在聊天框打中文 → 点「中文→阿语 / 中文→英语」；看外语消息 → 复制后点「翻译」", colorSub)
         // 从「译键」App 的语音翻译回来时，检查剪贴板里的语音结果
         NotificationCenter.default.addObserver(self, selector: #selector(hostWillEnterForeground),
                                                name: .NSExtensionHostWillEnterForeground, object: nil)
@@ -98,6 +98,11 @@ final class KeyboardViewController: UIInputViewController {
             setStatus("还没有 API Key：点左上角 ⚙️，从剪贴板粘贴 Key", colorError)
         }
         checkVoiceResult()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        resumePendingClipboard()
     }
 
     override func viewWillLayoutSubviews() {
@@ -185,8 +190,8 @@ final class KeyboardViewController: UIInputViewController {
         toEn.titleLabel?.font = .boldSystemFont(ofSize: 16)
         let row1 = makeRow([toSq, toEn])
 
-        // 第二行：读取聊天框里的外语 → 译成中文，只显示
-        let toZh = makeKey("翻译", bg: colorKeyLight, fg: colorPrimary, action: #selector(translateToChinese))
+        // 第二行：读取剪贴板里的外语 → 译成中文，只显示
+        let toZh = makeKey("翻译", bg: colorKeyLight, fg: colorPrimary, action: #selector(translateClipboard))
         toZh.titleLabel?.font = .boldSystemFont(ofSize: 16)
         let row2 = makeRow([toZh])
         translateButtons = [toSq, toEn, toZh]
@@ -347,7 +352,7 @@ final class KeyboardViewController: UIInputViewController {
         if switching {
             original = hostOriginal
         } else if !KeyboardViewController.isMostlyChinese(text) {
-            setStatus("聊天框里不是中文，没有替换。看外语消息请点「翻译」", colorError)
+            setStatus("聊天框里不是中文，没有替换。看外语消息请复制后点「翻译」", colorError)
             return
         }
         content = original
@@ -371,26 +376,122 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 读取聊天框里的阿语 / 英语 → 译成中文，只显示在大输入框（不动聊天框）
-    @objc private func translateToChinese() {
-        if translating {
+    // MARK: - 翻译剪贴板
+
+    /// 剪贴板翻译的待办记录：系统弹出「允许粘贴」时键盘可能被收起甚至重建，
+    /// 记下来，等键盘重新出现后自动接着读，不用再点一次「翻译」。
+    private let clipboardPendingKey = "clipboard_pending_since"
+    private let clipboardAttemptsKey = "clipboard_pending_attempts"
+    private let clipboardPendingSeconds: TimeInterval = 60
+    /// 点一次「翻译」最多读几次剪贴板（用户选了「不允许」时，避免反复弹窗）
+    private let clipboardMaxAttempts = 2
+    private var readingClipboard = false
+
+    /// 一键：读取剪贴板 → 译成中文，显示在大输入框（不动聊天框）
+    @objc private func translateClipboard() {
+        if translating || clearing || readingClipboard {
             return
         }
-        let text = hostText()
-        if text.trimmed.isEmpty {
-            setStatus("聊天框里没有文字：先把外语消息复制、粘贴到聊天框，再点「翻译」", colorError)
+        if !hasFullAccess {
+            setStatus("读取剪贴板和联网需要权限：请到 设置 → 通用 → 键盘 → 键盘 → YiJian，打开「允许完全访问」", colorError)
+            return
+        }
+        // 只判断有没有文字，不会触发系统的粘贴询问
+        if !UIPasteboard.general.hasStrings {
+            setStatus("剪贴板里没有文字：先复制对方的消息，再点「翻译」", colorError)
+            return
+        }
+        let defaults = UserDefaults.standard
+        defaults.set(Date().timeIntervalSince1970, forKey: clipboardPendingKey)
+        defaults.set(0, forKey: clipboardAttemptsKey)
+        readClipboardAndTranslate()
+    }
+
+    /// 键盘重新出现时，接着做被「允许粘贴」弹窗打断的翻译
+    private func resumePendingClipboard() {
+        let defaults = UserDefaults.standard
+        let since = defaults.double(forKey: clipboardPendingKey)
+        if since <= 0 || readingClipboard {
+            return
+        }
+        let age = Date().timeIntervalSince1970 - since
+        if age < 0 || age > clipboardPendingSeconds || !hasFullAccess || translating || clearing
+            || defaults.integer(forKey: clipboardAttemptsKey) >= clipboardMaxAttempts {
+            finishPendingClipboard()
+            return
+        }
+        readClipboardAndTranslate()
+    }
+
+    private func finishPendingClipboard() {
+        UserDefaults.standard.removeObject(forKey: clipboardPendingKey)
+        UserDefaults.standard.removeObject(forKey: clipboardAttemptsKey)
+    }
+
+    private func readClipboardAndTranslate() {
+        readingClipboard = true
+        setTranslateButtonsEnabled(false)
+        setStatus("正在读取剪贴板…如果弹出询问，请点「允许粘贴」，会自动翻译", colorPrimary)
+        Task {
+            let defaults = UserDefaults.standard
+            var text = ""
+            while text.isEmpty && defaults.integer(forKey: clipboardAttemptsKey) < clipboardMaxAttempts {
+                let attempts = defaults.integer(forKey: clipboardAttemptsKey)
+                if attempts > 0 {
+                    // 刚点完「允许」时系统可能仍返回空，稍等再自动读一次
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+                defaults.set(attempts + 1, forKey: clipboardAttemptsKey)
+                text = await KeyboardViewController.readClipboardText().trimmed
+                if view.window == nil {
+                    break
+                }
+            }
+            readingClipboard = false
+            setTranslateButtonsEnabled(!translating)
+            // 等待授权期间键盘被收起：保留待办，重新出现时由 viewDidAppear 接着做
+            if view.window == nil {
+                if !text.isEmpty {
+                    // 已经读到内容说明已授权，重新出现时至少还能再读一次
+                    defaults.set(clipboardMaxAttempts - 1, forKey: clipboardAttemptsKey)
+                }
+                return
+            }
+            finishPendingClipboard()
+            if translating || clearing {
+                return
+            }
+            await translateClipboardText(text)
+        }
+    }
+
+    /// 在后台线程读取：系统询问「允许粘贴」时，这个调用会一直等到用户选择为止，不能卡住键盘界面
+    nonisolated private static func readClipboardText() async -> String {
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: UIPasteboard.general.string ?? "")
+            }
+        }
+    }
+
+    private func translateClipboardText(_ text: String) async {
+        if text.isEmpty {
+            setStatus("没有读到剪贴板。想不再询问：设置 → App → YiJian → 从其他 App 粘贴 → 选「允许」", colorError)
+            return
+        }
+        // 防止把刚复制的 API Key 当成消息发出去
+        if text.hasPrefix("AIza") || text == SettingsStore.load().apiKey {
+            setStatus("剪贴板里是 API Key，没有翻译。请先复制对方的消息", colorError)
             return
         }
         if KeyboardViewController.isMostlyChinese(text) {
-            setStatus("聊天框里是中文，不用译成中文。要发外语请点「中文→阿语 / 中文→英语」", colorError)
+            setStatus("剪贴板里是中文，不用翻译。请先复制对方的阿语 / 英语消息", colorError)
             return
         }
         content = text
         lastSource = ""
-        Task {
-            _ = await doTranslate(foreign: lastForeign)
-            textView.setContentOffset(.zero, animated: false)
-        }
+        _ = await doTranslate(foreign: lastForeign)
+        textView.setContentOffset(.zero, animated: false)
     }
 
     private func foreignShortName(_ code: String) -> String {
