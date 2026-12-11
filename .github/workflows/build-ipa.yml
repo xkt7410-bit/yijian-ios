@@ -13,12 +13,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 用模拟聊天框检查读取 / 清空逻辑。Linux 机器不用排队，几分钟内就有结果
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check chat box read/clear logic
+        run: |
+          swiftc -parse-as-library Keyboard/HostTextEditor.swift Tests/HostTextEditorCheck.swift -o host-text-check
+          ./host-text-check
+
   build:
-    # 同时向 Apple 芯片 Mac 和 Intel Mac 排队，哪个先拿到机器都能产出 IPA（arm64 机器有时排队很久）
+    # 同时向几种 Mac 排队，哪个先拿到机器都能产出 IPA（GitHub 的 Mac 有时 15 分钟都分不到，会被自动取消）
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-latest, macos-15-intel]
+        runner: [macos-latest, macos-15, macos-26-intel, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -27,11 +40,6 @@ jobs:
 
       - name: Show Xcode version
         run: xcodebuild -version
-
-      - name: Check chat box read/clear logic
-        run: |
-          swiftc -parse-as-library Keyboard/HostTextEditor.swift Tests/HostTextEditorCheck.swift -o host-text-check
-          ./host-text-check
 
       - name: Install XcodeGen
         run: brew install xcodegen
